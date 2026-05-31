@@ -92,6 +92,8 @@
   let resolvedTheme = resolveTheme(themePref);
 
   let scanQueued = false;
+  let scanAllPending = false;
+  const pendingScanRoots = new Set();
   let leaderboardEl = null;
   let leaderboardRaf = 0;
   let activeToast = null;
@@ -185,17 +187,34 @@
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme(themePref));
   } catch (_) {}
 
-  function scheduleScan() {
+  function scheduleScan(roots) {
+    // No argument → full-document scan. An array of nodes → scan only those
+    // subtrees (the MutationObserver uses this to avoid re-querying the whole
+    // document, and re-measuring every note, on every DOM change). A full
+    // request wins over pending subtree requests when both land in one frame.
+    if (roots === undefined) {
+      scanAllPending = true;
+    } else {
+      for (const node of roots) pendingScanRoots.add(node);
+    }
     if (scanQueued) return;
     scanQueued = true;
     requestAnimationFrame(() => {
       scanQueued = false;
+      const full = scanAllPending;
+      const targets = full ? null : [...pendingScanRoots];
+      scanAllPending = false;
+      pendingScanRoots.clear();
       if (!document.body) {
-        setTimeout(scheduleScan, 50);
+        setTimeout(() => scheduleScan(), 50);
         return;
       }
-      scanInitialState();
-      scanDomNotes(document);
+      if (full) {
+        scanInitialState();
+        scanDomNotes(document);
+      } else {
+        for (const root of targets) scanDomNotes(root);
+      }
       renderBadges();
       renderCopyButtons();
       if (leaderboardEnabled) scheduleLeaderboardRender();
@@ -427,16 +446,27 @@
       '[data-note-id]',
       '[data-noteid]',
     ].join(',');
+    const linkSelector = 'a[href*="/explore/"],a[href*="/discovery/item/"],a[href*="/search_result/"]';
+    // querySelectorAll only matches descendants, so when scanning a subtree
+    // root (a MutationObserver added node) also test the root element itself.
+    if (scope !== document) {
+      if (scope.matches?.(selector)) add(scope);
+      if (scope.matches?.(linkSelector)) add(findNoteRoot(scope));
+    }
     scope.querySelectorAll(selector).forEach(add);
-    scope.querySelectorAll('a[href*="/explore/"],a[href*="/discovery/item/"],a[href*="/search_result/"]').forEach((link) => {
+    scope.querySelectorAll(linkSelector).forEach((link) => {
       add(findNoteRoot(link));
     });
 
-    const locationId = getNoteIdFromUrl(location.href);
-    if (locationId) {
-      for (const detailSelector of ['.note-detail', '.note-container', '.interaction-container', '[class*="note-detail"]']) {
-        const detail = document.querySelector(detailSelector);
-        if (detail) add(detail);
+    // The detail-page note sits outside any freshly-added subtree, so only look
+    // for it during full-document scans; the periodic full sweep keeps it fresh.
+    if (scope === document) {
+      const locationId = getNoteIdFromUrl(location.href);
+      if (locationId) {
+        for (const detailSelector of ['.note-detail', '.note-container', '.interaction-container', '[class*="note-detail"]']) {
+          const detail = document.querySelector(detailSelector);
+          if (detail) add(detail);
+        }
       }
     }
     return out;
@@ -654,6 +684,14 @@
       });
 
       const host = getOverlayHost(el);
+      // One badge per host: on the detail page several note elements
+      // (.note-detail / .note-container / .interaction-container) resolve to the
+      // same media-container host, so guard per-host like renderCopyButtons does
+      // to avoid stacking overlapping badges (sometimes for different note ids).
+      if (host.querySelector?.(':scope > .xvm-badge')) {
+        el.setAttribute('data-xvm-scored', '1');
+        continue;
+      }
       ensurePositioned(host);
       if (isDetailMediaHost(host)) badge.classList.add('xvm-badge--detail');
       host.appendChild(badge);
@@ -1348,12 +1386,20 @@
 
   const observer = new MutationObserver((mutations) => {
     if (isOwnMutationBatch(mutations)) return;
-    scheduleScan();
+    const added = [];
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (node.nodeType === Node.ELEMENT_NODE) added.push(node);
+      }
+    }
+    // Newly added subtrees → scan just those. Pure-removal batches need no
+    // rescan; the periodic full sweep below reconciles any drift.
+    if (added.length) scheduleScan(added);
   });
   function start() {
     scheduleScan();
     observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
-    setInterval(scheduleScan, 2500);
+    setInterval(() => scheduleScan(), 2500);
   }
 
   if (document.readyState === 'loading') {
