@@ -6,6 +6,16 @@
   const noteElementStore = new Map();
   const notePositionStore = new Map();
   const seenObjects = new WeakSet();
+  // Per-element scan state: { id, dirty, extractedAt }. DOM extraction is the
+  // expensive part of a scan, so it only reruns for elements that are new,
+  // changed id, or had a mutation inside them.
+  const noteElementState = new WeakMap();
+  const pendingRoots = new Set();
+  const dirtyNoteElements = new Set();
+  const deferredNoteElements = new Set();
+  // Note ids whose data changed since the last scan (API response or DOM).
+  const changedNoteIds = new Set();
+  const noteIdByUrl = new Map();
 
   const DEFAULT_THRESHOLDS = { trending: 100, viral: 500 };
   const DEFAULT_LB_COLUMNS = [
@@ -19,6 +29,7 @@
   const KNOWN_COLUMN_IDS = DEFAULT_LB_COLUMNS.map((col) => col.id);
   const NOTE_ID_RE = /^[0-9a-zA-Z]{12,40}$/;
   const XHS_API_RE = /\/api\/sns\/web\//i;
+  const PLAIN_PATH_RE = /^\/(?!\/)[A-Za-z0-9_\-/?=&.#%~]*$/;
   const MARKDOWN_IMAGE_LIMIT = 9;
   const PLUGIN_NAME = 'Red Viral Monitor';
   const MARKDOWN_TITLE_SELECTORS = [
@@ -80,6 +91,44 @@
     '[class*="toolbar"]',
     '[class*="footer"]',
   ];
+  const METRIC_ROOT_SELECTOR = METRIC_ROOT_SELECTORS.join(',');
+  const CLEAN_TEXT_NEEDED_RE = /[\u00a0\t]| {2}|\n{3}/;
+  const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-1v-2h1a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1H8Zm-4 4a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-6Zm3-1a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H7Z"/></svg>';
+  const NOTE_ELEMENT_SELECTOR = [
+    '.note-item',
+    '.note-card',
+    '.feeds-page .note-item',
+    '.search-note-card',
+    '.explore-note',
+    '.note-detail',
+    '.note-container',
+    '[data-note-id]',
+    '[data-noteid]',
+  ].join(',');
+  const NOTE_LINK_SELECTOR = 'a[href*="/explore/"],a[href*="/discovery/item/"],a[href*="/search_result/"]';
+  const NOTE_CANDIDATE_SELECTOR = `${NOTE_ELEMENT_SELECTOR},${NOTE_LINK_SELECTOR}`;
+  const DETAIL_ROOT_SELECTORS = ['.note-detail', '.note-container', '.interaction-container', '[class*="note-detail"]'];
+  const METRIC_PATTERNS = {
+    likes: compileMetricPatterns(['赞', '点赞', '喜欢', 'like', 'likes']),
+    collects: compileMetricPatterns(['收藏', 'collect', 'collects']),
+    comments: compileMetricPatterns(['评论', '留言', 'comment', 'comments']),
+    shares: compileMetricPatterns(['分享', '转发', 'share', 'shares']),
+  };
+  // Scans are incremental: a frame only looks at the nodes that were just
+  // added or changed. A full-document pass is the safety net behind that; it
+  // runs from the timer below, and no more often than FULL_SCAN_MIN_INTERVAL_MS
+  // while a candidate is still waiting to reach its on-screen size.
+  const SCAN_TICK_MS = 2500;
+  const FULL_SCAN_MIN_INTERVAL_MS = 500;
+  // On a page with no DOM activity at all, only every Nth tick does a full pass.
+  const IDLE_FULL_SCAN_EVERY_TICKS = 12;
+  // A note whose DOM keeps changing is re-extracted at most this often.
+  const REEXTRACT_MIN_INTERVAL_MS = 400;
+  const MAX_PENDING_ROOTS = 200;
+  // After a scan, the next one waits this long, so cards that trickle in one
+  // per frame are handled a few at a time instead of with a scan each.
+  const SCAN_MIN_INTERVAL_MS = 200;
+  const LEADERBOARD_MIN_INTERVAL_MS = 250;
 
   let localizedStrings = {};
   let velocityThresholds = { ...DEFAULT_THRESHOLDS };
@@ -92,8 +141,25 @@
   let resolvedTheme = resolveTheme(themePref);
 
   let scanQueued = false;
+  let noteSeq = 0;
+  let fullScanPending = true;
+  let lastScanAt = 0;
+  let lastFullScanAt = 0;
+  let lastScanHref = '';
+  let sawMutationSinceFullScan = false;
+  let hasUndersizedCandidates = false;
+  let idleTicks = 0;
+  let deferredScanTimer = 0;
+  let noiseCache = null;
+  const joinedSelectors = new WeakMap();
+  let rectCache = null;
+  let copyButtonTemplate = null;
   let leaderboardEl = null;
   let leaderboardRaf = 0;
+  let leaderboardTimer = 0;
+  let leaderboardDirty = true;
+  let lastLeaderboardRenderAt = 0;
+  let leaderboardSignature = '';
   let activeToast = null;
 
   function i18n(key) {
@@ -185,21 +251,64 @@
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyTheme(themePref));
   } catch (_) {}
 
-  function scheduleScan() {
+  function scheduleScan(full = true) {
+    if (full) fullScanPending = true;
     if (scanQueued) return;
     scanQueued = true;
-    requestAnimationFrame(() => {
-      scanQueued = false;
-      if (!document.body) {
-        setTimeout(scheduleScan, 50);
-        return;
-      }
+    const wait = lastScanAt + SCAN_MIN_INTERVAL_MS - Date.now();
+    if (wait > 0) setTimeout(() => requestAnimationFrame(runScan), wait);
+    else requestAnimationFrame(runScan);
+  }
+
+  function runScan() {
+    scanQueued = false;
+    if (!document.body) {
+      setTimeout(scheduleScan, 50);
+      return;
+    }
+    const now = Date.now();
+    lastScanAt = now;
+    const full = fullScanPending
+      || pendingRoots.size > MAX_PENDING_ROOTS
+      || location.href !== lastScanHref
+      || (hasUndersizedCandidates && now - lastFullScanAt >= FULL_SCAN_MIN_INTERVAL_MS);
+    let elements;
+    // Nothing is written to the DOM until renderOverlays, so every element
+    // needs measuring only once per scan.
+    rectCache = new Map();
+    if (full) {
+      fullScanPending = false;
+      lastFullScanAt = now;
+      lastScanHref = location.href;
+      sawMutationSinceFullScan = false;
+      hasUndersizedCandidates = false;
+      idleTicks = 0;
+      leaderboardDirty = true;
       scanInitialState();
-      scanDomNotes(document);
-      renderBadges();
-      renderCopyButtons();
-      if (leaderboardEnabled) scheduleLeaderboardRender();
-    });
+      elements = collectNoteElements(document);
+    } else {
+      elements = collectPendingNoteElements();
+      for (const el of dirtyNoteElements) {
+        if (el.isConnected) elements.add(el);
+      }
+    }
+    pendingRoots.clear();
+    dirtyNoteElements.clear();
+    scanNoteElements(elements, now);
+    rectCache = null;
+    renderOverlays(full ? noteElementStore : currentOverlayEntries(elements));
+    changedNoteIds.clear();
+    if (leaderboardEnabled && leaderboardDirty) scheduleLeaderboardRender();
+  }
+
+  // Safety-net timer. Skips the full pass while nothing on the page could have
+  // changed what it would find.
+  function onScanTick() {
+    idleTicks += 1;
+    if (sawMutationSinceFullScan || hasUndersizedCandidates
+      || location.href !== lastScanHref || idleTicks >= IDLE_FULL_SCAN_EVERY_TICKS) {
+      scheduleScan();
+    }
   }
 
   function scanInitialState() {
@@ -219,7 +328,7 @@
     try {
       const json = source === 'fetch' ? await response.clone().json() : response.json();
       const found = scanForNotes(json);
-      if (found) scheduleScan();
+      if (found) scheduleScan(false);
     } catch (_) {}
   }
 
@@ -345,8 +454,12 @@
       shares: maxMetric(prev?.shares, next.shares),
       createdAt: next.createdAt || prev?.createdAt || null,
       updatedAt: Date.now(),
+      // First-seen order; keeps tied leaderboard rows in a stable order.
+      seq: prev?.seq ?? (noteSeq += 1),
     });
     noteDataStore.set(merged.id, merged);
+    changedNoteIds.add(merged.id);
+    leaderboardDirty = true;
     return merged;
   }
 
@@ -379,18 +492,55 @@
   }
 
   function scanDomNotes(root) {
-    for (const el of collectNoteElements(root)) {
-      const id = getNoteIdFromElement(el);
-      if (!id) continue;
-      rememberNoteElement(id, el);
-      const domData = extractDomNoteData(el, id);
-      if (domData) mergeNoteData(domData);
+    scanNoteElements(collectNoteElements(root), Date.now());
+  }
+
+  function scanNoteElements(elements, now) {
+    let deferMs = 0;
+    // Nothing below writes to the DOM, so the notes of one pass can share what
+    // is known about their common ancestors.
+    noiseCache = new Map();
+    try {
+      for (const el of elements) {
+        const id = getNoteIdFromElement(el);
+        if (!id) continue;
+        rememberNoteElement(id, el);
+        let state = noteElementState.get(el);
+        if (!state || state.id !== id) {
+          state = { id, dirty: true, extractedAt: 0 };
+          noteElementState.set(el, state);
+        }
+        if (!state.dirty) continue;
+        const wait = state.extractedAt + REEXTRACT_MIN_INTERVAL_MS - now;
+        if (wait > 0) {
+          deferMs = deferMs ? Math.min(deferMs, wait) : wait;
+          deferredNoteElements.add(el);
+          continue;
+        }
+        state.dirty = false;
+        state.extractedAt = now;
+        const domData = extractDomNoteData(el, id);
+        if (domData) mergeNoteData(domData);
+      }
+    } finally {
+      noiseCache = null;
+    }
+    if (deferMs && !deferredScanTimer) {
+      deferredScanTimer = setTimeout(() => {
+        deferredScanTimer = 0;
+        for (const el of deferredNoteElements) dirtyNoteElements.add(el);
+        deferredNoteElements.clear();
+        scheduleScan(false);
+      }, deferMs);
     }
   }
 
   function rememberNoteElement(id, el) {
     if (!id || !el) return;
-    noteElementStore.set(id, el);
+    if (noteElementStore.get(id) !== el) {
+      noteElementStore.set(id, el);
+      leaderboardDirty = true;
+    }
     rememberNotePosition(id, el);
   }
 
@@ -406,39 +556,53 @@
     });
   }
 
+  function addNoteCandidate(out, el) {
+    if (!el || el === document.body || el === document.documentElement) return;
+    const rect = safeRect(el);
+    if (rect.width < 80 || rect.height < 60) {
+      // It may still be laying out (image not loaded yet); look again soon.
+      hasUndersizedCandidates = true;
+      return;
+    }
+    out.add(el);
+  }
+
+  function addDetailCandidates(out, untrackedOnly = false) {
+    if (!getNoteIdFromUrl(location.href)) return;
+    for (const detailSelector of DETAIL_ROOT_SELECTORS) {
+      const detail = document.querySelector(detailSelector);
+      if (detail && !(untrackedOnly && noteElementState.has(detail))) addNoteCandidate(out, detail);
+    }
+  }
+
   function collectNoteElements(root = document) {
     const out = new Set();
     const scope = root.querySelectorAll ? root : document;
-    const add = (el) => {
-      if (!el || el === document.body || el === document.documentElement) return;
-      const rect = safeRect(el);
-      if (rect.width < 80 || rect.height < 60) return;
-      out.add(el);
-    };
+    scope.querySelectorAll(NOTE_ELEMENT_SELECTOR).forEach((el) => addNoteCandidate(out, el));
+    scope.querySelectorAll(NOTE_LINK_SELECTOR).forEach((link) => addNoteCandidate(out, findNoteRoot(link)));
+    addDetailCandidates(out);
+    return out;
+  }
 
-    const selector = [
-      '.note-item',
-      '.note-card',
-      '.feeds-page .note-item',
-      '.search-note-card',
-      '.explore-note',
-      '.note-detail',
-      '.note-container',
-      '[data-note-id]',
-      '[data-noteid]',
-    ].join(',');
-    scope.querySelectorAll(selector).forEach(add);
-    scope.querySelectorAll('a[href*="/explore/"],a[href*="/discovery/item/"],a[href*="/search_result/"]').forEach((link) => {
-      add(findNoteRoot(link));
-    });
-
-    const locationId = getNoteIdFromUrl(location.href);
-    if (locationId) {
-      for (const detailSelector of ['.note-detail', '.note-container', '.interaction-container', '[class*="note-detail"]']) {
-        const detail = document.querySelector(detailSelector);
-        if (detail) add(detail);
-      }
+  // Incremental counterpart of collectNoteElements: only looks inside the
+  // subtrees added since the last scan, widened to the enclosing note element
+  // when that one is not tracked yet (tracked ones are handled via `dirty`).
+  function collectPendingNoteElements() {
+    const out = new Set();
+    const scopes = new Set();
+    for (const root of pendingRoots) {
+      if (!root.isConnected) continue;
+      const owner = root.closest(NOTE_ELEMENT_SELECTOR);
+      scopes.add(owner && !noteElementState.has(owner) ? owner : root);
     }
+    for (const scope of scopes) {
+      if (scope.matches(NOTE_ELEMENT_SELECTOR)) addNoteCandidate(out, scope);
+      scope.querySelectorAll(NOTE_ELEMENT_SELECTOR).forEach((el) => addNoteCandidate(out, el));
+      const outerLink = scope.closest(NOTE_LINK_SELECTOR);
+      if (outerLink) addNoteCandidate(out, findNoteRoot(outerLink));
+      scope.querySelectorAll(NOTE_LINK_SELECTOR).forEach((link) => addNoteCandidate(out, findNoteRoot(link)));
+    }
+    if (scopes.size) addDetailCandidates(out, true);
     return out;
   }
 
@@ -455,10 +619,7 @@
   }
 
   function getNoteIdFromElement(el) {
-    const explicit = firstString(
-      el.dataset?.noteId, el.dataset?.noteid,
-      el.getAttribute?.('data-note-id'), el.getAttribute?.('data-noteid')
-    );
+    const explicit = firstString(el.getAttribute?.('data-note-id'), el.getAttribute?.('data-noteid'));
     if (isNoteId(explicit)) return explicit;
 
     const ownHref = el.matches?.('a[href]') ? el.getAttribute('href') : '';
@@ -474,22 +635,48 @@
     const locationId = getNoteIdFromUrl(location.href);
     if (locationId && el.matches?.('.note-detail,.note-container,[class*="note-detail"]')) return locationId;
 
-    const generic = firstString(el.dataset?.id, el.getAttribute?.('data-id'));
+    const generic = firstString(el.getAttribute?.('data-id'));
     if (isNoteId(generic)) return generic;
     return '';
   }
 
   function getNoteIdFromUrl(raw) {
     if (!raw) return '';
+    const cached = noteIdByUrl.get(raw);
+    if (cached !== undefined) return cached;
     let path = String(raw);
-    try { path = new URL(raw, location.origin).pathname; } catch (_) {}
+    if (PLAIN_PATH_RE.test(path) && !path.includes('/.') && !path.includes('%2')) {
+      // Plain site-relative href: its pathname is just the part before ?/#.
+      path = path.split(/[?#]/, 1)[0];
+    } else {
+      try { path = new URL(raw, location.origin).pathname; } catch (_) {}
+    }
     const match = path.match(/\/(?:explore|search_result|discovery\/item)\/([0-9a-zA-Z]+)/);
-    return isNoteId(match?.[1]) ? match[1] : '';
+    const id = isNoteId(match?.[1]) ? match[1] : '';
+    if (noteIdByUrl.size >= 2000) noteIdByUrl.clear();
+    noteIdByUrl.set(raw, id);
+    return id;
   }
 
   function extractDomNoteData(el, id) {
-    const rawText = cleanText(el.innerText || '');
-    const text = readElementTextForMarkdown(el) || trimTextBeforeComments(stripMarkdownUiText(rawText));
+    if (noiseCache) return extractDomNoteDataUncached(el, id);
+    noiseCache = new Map();
+    try {
+      return extractDomNoteDataUncached(el, id);
+    } finally {
+      noiseCache = null;
+    }
+  }
+
+  function extractDomNoteDataUncached(el, id) {
+    // innerText forces layout and walks the whole subtree; only the fallback
+    // paths below need it.
+    let rawText = null;
+    const getRawText = () => {
+      if (rawText === null) rawText = cleanText(el.innerText || '');
+      return rawText;
+    };
+    const text = readElementTextForMarkdown(el) || trimTextBeforeComments(stripMarkdownUiText(getRawText()));
     const title = readElementTitleForMarkdown(el, text) || firstReadableLine(text);
     const authorName = cleanText(queryText(el, [
       '.author',
@@ -501,7 +688,7 @@
       '[class*="nickname"]',
     ]));
     const metrics = parseMetricsFromElement(el);
-    const createdAt = parseDateFromText(text || rawText);
+    const createdAt = parseDateFromText(text || getRawText());
     const image = extractDomImage(el);
     const link = el.matches?.('a[href]') ? el : el.querySelector?.('a[href*="/explore/"],a[href*="/search_result/"]');
     const url = link?.href || (getNoteIdFromUrl(location.href) === id ? location.href : buildNoteUrl(id));
@@ -537,7 +724,8 @@
   function parseMetricsFromElement(el) {
     const samples = new Set();
     const add = (value) => {
-      const text = cleanText(value || '');
+      if (!value) return;
+      const text = cleanText(value);
       if (text) samples.add(text);
     };
     const addTextSamples = (value) => {
@@ -561,38 +749,53 @@
 
     const metrics = { likes: 0, collects: 0, comments: 0, shares: 0 };
     for (const text of samples) {
-      metrics.likes = Math.max(metrics.likes, extractMetric(text, ['赞', '点赞', '喜欢', 'like', 'likes']));
-      metrics.collects = Math.max(metrics.collects, extractMetric(text, ['收藏', 'collect', 'collects']));
-      metrics.comments = Math.max(metrics.comments, extractMetric(text, ['评论', '留言', 'comment', 'comments']));
-      metrics.shares = Math.max(metrics.shares, extractMetric(text, ['分享', '转发', 'share', 'shares']));
+      if (!/[0-9]/.test(text)) continue; // every pattern needs a number
+      metrics.likes = Math.max(metrics.likes, extractMetric(text, METRIC_PATTERNS.likes));
+      metrics.collects = Math.max(metrics.collects, extractMetric(text, METRIC_PATTERNS.collects));
+      metrics.comments = Math.max(metrics.comments, extractMetric(text, METRIC_PATTERNS.comments));
+      metrics.shares = Math.max(metrics.shares, extractMetric(text, METRIC_PATTERNS.shares));
     }
     return metrics;
   }
 
   function collectMetricRoots(el) {
     const roots = new Set();
-    for (const selector of METRIC_ROOT_SELECTORS) {
-      el.querySelectorAll?.(selector).forEach((node) => {
-        if (!isInsideMarkdownNoise(node)) roots.add(node);
-      });
+    const addRoot = (node) => {
+      if (!isInsideMarkdownNoise(node)) roots.add(node);
+    };
+    if (typeof el.matches === 'function') {
+      // One query for all selectors; the caller does not depend on root order.
+      el.querySelectorAll(METRIC_ROOT_SELECTOR).forEach(addRoot);
+    } else {
+      for (const selector of METRIC_ROOT_SELECTORS) el.querySelectorAll?.(selector).forEach(addRoot);
     }
     if (!roots.size) roots.add(el);
     return roots;
   }
 
-  function extractMetric(text, labels) {
-    const source = String(text || '').replace(/\s+/g, ' ');
-    let best = 0;
+  function compileMetricPatterns(labels) {
+    const patterns = [];
+    const escapedLabels = [];
     for (const label of labels) {
       const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const patterns = [
+      escapedLabels.push(escaped);
+      patterns.push(
         new RegExp(`${escaped}\\s*[:：]?\\s*([0-9][0-9,.]*\\s*(?:万|千|k|K|w|W)?)`, 'i'),
         new RegExp(`([0-9][0-9,.]*\\s*(?:万|千|k|K|w|W)?)\\s*${escaped}`, 'i'),
-      ];
-      for (const re of patterns) {
-        const match = source.match(re);
-        if (match) best = Math.max(best, parseCount(match[1]));
-      }
+      );
+    }
+    // `hint` matches whenever any label occurs at all, so most text is
+    // rejected with one test instead of two per label.
+    return { hint: new RegExp(escapedLabels.join('|'), 'i'), patterns };
+  }
+
+  function extractMetric(text, metric) {
+    if (!metric.hint.test(text)) return 0;
+    const source = String(text || '').replace(/\s+/g, ' ');
+    let best = 0;
+    for (const re of metric.patterns) {
+      const match = source.match(re);
+      if (match) best = Math.max(best, parseCount(match[1]));
     }
     return best;
   }
@@ -632,74 +835,101 @@
     return img?.currentSrc || img?.src || '';
   }
 
-  function renderBadges() {
-    for (const [id, el] of noteElementStore) {
+  // id -> element for what an incremental scan touched: the freshly scanned
+  // elements that currently own their note id, plus the elements of notes whose
+  // data just changed (e.g. an API response for cards already on the page).
+  function currentOverlayEntries(elements) {
+    const entries = new Map();
+    for (const el of elements) {
+      const id = noteElementState.get(el)?.id;
+      if (id && noteElementStore.get(id) === el) entries.set(id, el);
+    }
+    for (const id of changedNoteIds) {
+      const el = noteElementStore.get(id);
+      if (el) entries.set(id, el);
+    }
+    return entries;
+  }
+
+  // Adds missing heat badges and copy buttons. All DOM reads (including the
+  // computed-style check) happen before any write so that inserting overlays
+  // for a page of new cards costs one style recalculation instead of one each.
+  function renderOverlays(entries) {
+    const jobs = [];
+    for (const [id, el] of entries) {
       if (!el.isConnected) {
         noteElementStore.delete(id);
         continue;
       }
-      if (el.hasAttribute('data-xvm-scored')) continue;
       const data = noteDataStore.get(id);
-      if (!data || data.heat <= 0) continue;
-
-      const badge = document.createElement('button');
-      badge.type = 'button';
-      badge.className = `xvm-badge ${badgeClassFor(data.velocity)}`;
-      badge.textContent = `${badgePrefixFor(data.velocity)} ${formatVelocity(data.velocity)}`;
-      badge.title = buildTooltip(data);
-      badge.addEventListener('click', (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        showToast(buildTooltip(data), { sticky: true });
-      });
-
       const host = getOverlayHost(el);
-      ensurePositioned(host);
-      if (isDetailMediaHost(host)) badge.classList.add('xvm-badge--detail');
-      host.appendChild(badge);
-      el.setAttribute('data-xvm-scored', '1');
+      const copyButton = host.querySelector?.(':scope > .xvm-copy-md-button');
+      const badge = !!data && data.heat > 0 && !el.hasAttribute('data-xvm-scored');
+      const copy = copyAsMarkdownEnabled && !copyButton && !!data;
+      const staleCopyButton = copyAsMarkdownEnabled ? null : copyButton;
+      if (!badge && !copy && !staleCopyButton) continue;
+      const needsRelative = (badge || copy) && !host.dataset.xvmPositioned
+        && getComputedStyle(host).position === 'static';
+      jobs.push({ id, el, host, data, badge, copy, staleCopyButton, needsRelative });
+    }
+
+    for (const job of jobs) {
+      const { id, el, host, data } = job;
+      job.staleCopyButton?.remove();
+      if (job.needsRelative) host.style.position = 'relative';
+      if (job.badge || job.copy) host.dataset.xvmPositioned = '1';
+      if (job.badge) {
+        host.appendChild(createBadge(data, host));
+        el.setAttribute('data-xvm-scored', '1');
+      }
+      if (job.copy) host.appendChild(createCopyButton(id, el, data, host));
     }
   }
 
-  function renderCopyButtons() {
-    for (const [id, el] of noteElementStore) {
-      if (!el.isConnected) continue;
-      const host = getOverlayHost(el);
-      const existing = host.querySelector?.(':scope > .xvm-copy-md-button');
-      if (!copyAsMarkdownEnabled) {
-        existing?.remove();
-        continue;
-      }
-      if (existing) continue;
-      const data = noteDataStore.get(id);
-      if (!data) continue;
-      ensurePositioned(host);
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'xvm-copy-md-button';
-      btn.title = i18n('contentCopyMdLabel');
-      btn.setAttribute('aria-label', i18n('contentCopyMdLabel'));
-      btn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-1v-2h1a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1H8Zm-4 4a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-6Zm3-1a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H7Z"/></svg>';
-      btn.addEventListener('click', async (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (btn.disabled) return;
-        btn.disabled = true;
-        btn.setAttribute('aria-busy', 'true');
-        try {
-          const latest = noteDataStore.get(id) || data;
-          const ok = await copyTextToClipboard(buildNoteMarkdown(latest, el));
-          showToast(ok ? i18n('contentCopyMdDone') : i18n('contentCopyMdCopyFailed'), { kind: ok ? 'success' : 'error' });
-        } finally {
-          setTimeout(() => {
-            btn.disabled = false;
-            btn.removeAttribute('aria-busy');
-          }, 600);
-        }
-      });
-      if (isDetailMediaHost(host)) btn.classList.add('xvm-copy-md-button--detail');
-      host.appendChild(btn);
+  function createBadge(data, host) {
+    const badge = document.createElement('button');
+    badge.type = 'button';
+    badge.className = `xvm-badge ${badgeClassFor(data.velocity)}`;
+    badge.textContent = `${badgePrefixFor(data.velocity)} ${formatVelocity(data.velocity)}`;
+    badge.title = buildTooltip(data);
+    badge.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      showToast(buildTooltip(data), { sticky: true });
+    });
+    if (isDetailMediaHost(host)) badge.classList.add('xvm-badge--detail');
+    return badge;
+  }
+
+  function createCopyButton(id, el, data, host) {
+    if (!copyButtonTemplate) {
+      copyButtonTemplate = document.createElement('button');
+      copyButtonTemplate.type = 'button';
+      copyButtonTemplate.className = 'xvm-copy-md-button';
+      copyButtonTemplate.innerHTML = COPY_ICON_SVG;
     }
+    const btn = copyButtonTemplate.cloneNode(true);
+    btn.title = i18n('contentCopyMdLabel');
+    btn.setAttribute('aria-label', i18n('contentCopyMdLabel'));
+    btn.addEventListener('click', async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      try {
+        const latest = noteDataStore.get(id) || data;
+        const ok = await copyTextToClipboard(buildNoteMarkdown(latest, el));
+        showToast(ok ? i18n('contentCopyMdDone') : i18n('contentCopyMdCopyFailed'), { kind: ok ? 'success' : 'error' });
+      } finally {
+        setTimeout(() => {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+        }, 600);
+      }
+    });
+    if (isDetailMediaHost(host)) btn.classList.add('xvm-copy-md-button--detail');
+    return btn;
   }
 
   function isDetailNoteElement(el) {
@@ -719,13 +949,6 @@
     return root.querySelector?.('.media-container,[class*="media-container"]')
       || el.querySelector?.('.note-content,.interaction-container,[class*="content"]')
       || el;
-  }
-
-  function ensurePositioned(el) {
-    if (!el || el.dataset.xvmPositioned) return;
-    const style = getComputedStyle(el);
-    if (style.position === 'static') el.style.position = 'relative';
-    el.dataset.xvmPositioned = '1';
   }
 
   function badgeClassFor(velocity) {
@@ -801,12 +1024,42 @@
     return trimTextBeforeComments(cleanText(el.innerText || el.textContent || ''));
   }
 
+  // Every node under `root` matching any of `selectors`, in document order,
+  // from a single query. Null when `root` cannot say which selector a node
+  // matched; callers then query selector by selector.
+  function querySelectorHits(root, selectors) {
+    if (typeof root.matches !== 'function') return null;
+    let joined = joinedSelectors.get(selectors);
+    if (!joined) {
+      joined = selectors.join(',');
+      joinedSelectors.set(selectors, joined);
+    }
+    return root.querySelectorAll(joined);
+  }
+
   function firstTextFromSelectors(root, selectors) {
-    for (const selector of selectors) {
-      const el = root.querySelector?.(selector);
-      if (isInsideMarkdownNoise(el)) continue;
+    const read = (el) => {
+      if (isInsideMarkdownNoise(el)) return '';
       const text = cleanText(el?.innerText || el?.textContent || '');
-      if (text && !looksLikeMarkdownNoiseLine(text)) return text;
+      return text && !looksLikeMarkdownNoiseLine(text) ? text : '';
+    };
+    const hits = querySelectorHits(root, selectors);
+    if (!hits) {
+      for (const selector of selectors) {
+        const text = read(root.querySelector?.(selector));
+        if (text) return text;
+      }
+      return '';
+    }
+    // With a single hit every selector that matches anything matches that node.
+    if (hits.length <= 1) return hits.length ? read(hits[0]) : '';
+    for (const selector of selectors) {
+      for (const node of hits) {
+        if (!node.matches(selector)) continue;
+        const text = read(node);
+        if (text) return text;
+        break; // only the first match of a selector counts
+      }
     }
     return '';
   }
@@ -814,14 +1067,31 @@
   function collectTextFromSelectors(root, selectors) {
     const parts = [];
     const seen = new Set();
-    for (const selector of selectors) {
-      root.querySelectorAll?.(selector).forEach((node) => {
-        if (isInsideMarkdownNoise(node)) return;
-        const text = cleanText(node.innerText || node.textContent || '');
-        if (!text || seen.has(text) || looksLikeMarkdownNoiseLine(text)) return;
-        seen.add(text);
-        parts.push(text);
-      });
+    const visit = (node) => {
+      if (isInsideMarkdownNoise(node)) return;
+      const text = cleanText(node.innerText || node.textContent || '');
+      if (!text || seen.has(text) || looksLikeMarkdownNoiseLine(text)) return;
+      seen.add(text);
+      parts.push(text);
+    };
+    const hits = querySelectorHits(root, selectors);
+    if (!hits) {
+      for (const selector of selectors) root.querySelectorAll?.(selector).forEach(visit);
+    } else if (hits.length === 1) {
+      visit(hits[0]);
+    } else if (hits.length > 1) {
+      // Same order as one query per selector: by selector, then document
+      // order. A node is visited at the first selector it matches; visiting
+      // it again for a later selector would add nothing.
+      const pending = new Set(hits);
+      for (const selector of selectors) {
+        for (const node of pending) {
+          if (!node.matches(selector)) continue;
+          pending.delete(node);
+          visit(node);
+        }
+        if (!pending.size) break;
+      }
     }
     return cleanText(parts.join('\n\n'));
   }
@@ -833,7 +1103,27 @@
   }
 
   function isInsideMarkdownNoise(node) {
-    return !!node?.closest?.(MARKDOWN_NOISE_SELECTOR);
+    if (!node) return false;
+    if (!noiseCache || typeof node.matches !== 'function') return !!node.closest?.(MARKDOWN_NOISE_SELECTOR);
+    // Same answer as closest(), but nodes of one note share their ancestors,
+    // so each ancestor is tested once per extraction instead of once per node.
+    const chain = [];
+    let inside = false;
+    for (let cur = node; cur; cur = cur.parentElement) {
+      const known = noiseCache.get(cur);
+      if (known !== undefined) {
+        inside = known;
+        break;
+      }
+      if (cur.matches(MARKDOWN_NOISE_SELECTOR)) {
+        noiseCache.set(cur, true);
+        inside = true;
+        break;
+      }
+      chain.push(cur);
+    }
+    for (const cur of chain) noiseCache.set(cur, inside);
+    return inside;
   }
 
   function looksLikeMarkdownNoiseLine(line) {
@@ -982,7 +1272,15 @@
   }
 
   function scheduleLeaderboardRender() {
-    if (leaderboardRaf) return;
+    if (leaderboardRaf || leaderboardTimer) return;
+    const wait = lastLeaderboardRenderAt + LEADERBOARD_MIN_INTERVAL_MS - Date.now();
+    if (wait > 0) {
+      leaderboardTimer = setTimeout(() => {
+        leaderboardTimer = 0;
+        scheduleLeaderboardRender();
+      }, wait);
+      return;
+    }
     leaderboardRaf = requestAnimationFrame(() => {
       leaderboardRaf = 0;
       renderLeaderboard();
@@ -990,6 +1288,8 @@
   }
 
   function renderLeaderboard() {
+    leaderboardDirty = false;
+    lastLeaderboardRenderAt = Date.now();
     if (!leaderboardEnabled) return hideLeaderboard();
     if (!document.body) {
       setTimeout(scheduleLeaderboardRender, 50);
@@ -1010,44 +1310,97 @@
       bindLeaderboardDrag(leaderboardEl);
       bindLeaderboardList(leaderboardEl.querySelector('.xvm-lb-list'));
       window.postMessage({ type: 'RVM_LB_POS_REQUEST' }, '*');
+      leaderboardSignature = '';
     }
-    leaderboardEl.querySelector('.xvm-lb-title').textContent = i18n('contentLeaderboardTitle');
     const list = leaderboardEl.querySelector('.xvm-lb-list');
     if (!list) return;
+
+    // Build the rows as plain data first and leave the DOM alone when nothing
+    // visible changed, so rows are not torn down under the user's cursor.
+    const titleText = i18n('contentLeaderboardTitle');
+    const emptyText = i18n('contentLeaderboardEmpty');
+    const rows = buildLeaderboardRows();
+    const signature = JSON.stringify([titleText, emptyText, rows]);
+    if (signature === leaderboardSignature) return;
+    leaderboardSignature = signature;
+
+    leaderboardEl.querySelector('.xvm-lb-title').textContent = titleText;
     list.textContent = '';
 
-    const items = Array.from(noteDataStore.values())
-      .filter((item) => item.heat > 0 && hasCurrentPageNoteLocation(item.id))
-      .sort((a, b) => b.velocity - a.velocity || b.heat - a.heat)
-      .slice(0, leaderboardCount);
-
-    if (!items.length) {
+    if (!rows.length) {
       const empty = document.createElement('li');
       empty.className = 'xvm-lb-empty';
-      empty.textContent = i18n('contentLeaderboardEmpty');
+      empty.textContent = emptyText;
       list.appendChild(empty);
       return;
     }
 
-    items.forEach((item, idx) => {
+    for (const data of rows) {
       const row = document.createElement('li');
-      row.className = `xvm-lb-item ${badgeClassFor(item.velocity).replace('xvm-badge--', 'xvm-lb-')}`;
-      row.dataset.id = item.id;
-      row.title = item.title || item.url || '';
-      for (const col of leaderboardColumns) {
-        if (!col.visible) continue;
+      row.className = data.className;
+      row.dataset.id = data.id;
+      row.title = data.title;
+      for (const [colId, text] of data.cells) {
         const span = document.createElement('span');
-        span.className = `xvm-lb-${col.id}`;
-        if (col.id === 'rank') span.textContent = String(idx + 1);
-        if (col.id === 'icon') span.textContent = badgePrefixFor(item.velocity);
-        if (col.id === 'author') span.textContent = item.authorName || '';
-        if (col.id === 'preview') span.textContent = item.title || firstReadableLine(item.text) || i18n('contentFallbackNoteLabel');
-        if (col.id === 'heat') span.textContent = formatCompact(item.heat);
-        if (col.id === 'velocity') span.textContent = formatVelocity(item.velocity);
+        span.className = `xvm-lb-${colId}`;
+        span.textContent = text;
         row.appendChild(span);
       }
       list.appendChild(row);
+    }
+  }
+
+  function buildLeaderboardRows() {
+    // Only notes located on the current page can be listed, so start from the
+    // element/position stores instead of walking every note seen this session.
+    const href = location.href;
+    const ids = new Set();
+    for (const [id, el] of noteElementStore) {
+      if (!el.isConnected) continue;
+      const state = noteElementState.get(el);
+      if (!state || state.id === id) ids.add(id);
+    }
+    for (const [id, pos] of notePositionStore) {
+      if (pos.href === href) ids.add(id);
+    }
+
+    const ranked = [];
+    for (const id of ids) {
+      const item = noteDataStore.get(id);
+      if (item && item.heat > 0) ranked.push({ item, velocity: currentVelocity(item) });
+    }
+    ranked.sort((a, b) => b.velocity - a.velocity || b.item.heat - a.item.heat || a.item.seq - b.item.seq);
+
+    return ranked.slice(0, leaderboardCount).map(({ item, velocity }, idx) => {
+      const cells = [];
+      for (const col of leaderboardColumns) {
+        if (!col.visible) continue;
+        let text = '';
+        if (col.id === 'rank') text = String(idx + 1);
+        if (col.id === 'icon') text = badgePrefixFor(velocity);
+        if (col.id === 'author') text = item.authorName || '';
+        if (col.id === 'preview') text = item.title || firstReadableLine(item.text) || i18n('contentFallbackNoteLabel');
+        if (col.id === 'heat') text = formatCompact(item.heat);
+        if (col.id === 'velocity') text = formatVelocity(velocity);
+        cells.push([col.id, text]);
+      }
+      return {
+        id: item.id,
+        className: `xvm-lb-item ${badgeClassFor(velocity).replace('xvm-badge--', 'xvm-lb-')}`,
+        title: item.title || item.url || '',
+        cells,
+      };
     });
+  }
+
+  // Velocity as of now. Stored values are only refreshed when a note is
+  // re-merged, which no longer happens on every scan.
+  function currentVelocity(item) {
+    const createdMs = item.createdAt ? new Date(item.createdAt).getTime() : NaN;
+    const hours = Number.isFinite(createdMs)
+      ? Math.max((Date.now() - createdMs) / 3_600_000, 0.5)
+      : 24;
+    return item.heat / hours;
   }
 
   function bindLeaderboardList(list) {
@@ -1070,13 +1423,6 @@
         showToast(i18n('contentCopyMdNoNoteFound'), { kind: 'error' });
       }
     });
-  }
-
-  function hasCurrentPageNoteLocation(id) {
-    const el = noteElementStore.get(id);
-    if (isConnectedNoteElement(el, id)) return true;
-    const pos = notePositionStore.get(id);
-    return !!pos && pos.href === location.href;
   }
 
   function resolveNoteElement(id) {
@@ -1273,7 +1619,9 @@
   }
 
   function cleanText(value) {
-    return String(value || '').replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    const text = String(value || '');
+    if (!CLEAN_TEXT_NEEDED_RE.test(text)) return text.trim();
+    return text.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   }
 
   function looksLikeMetricLine(line) {
@@ -1289,8 +1637,13 @@
   }
 
   function safeRect(el) {
-    try { return el.getBoundingClientRect(); }
-    catch (_) { return { width: 0, height: 0, left: 0, top: 0 }; }
+    const cached = rectCache?.get(el);
+    if (cached) return cached;
+    let rect;
+    try { rect = el.getBoundingClientRect(); }
+    catch (_) { rect = { width: 0, height: 0, left: 0, top: 0 }; }
+    rectCache?.set(el, rect);
+    return rect;
   }
 
   function formatCompact(value) {
@@ -1333,27 +1686,108 @@
     return String(value || '').replace(/["\\]/g, '\\$&');
   }
 
-  function isXvmOwnedNode(node) {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) return true;
-    if (node.closest?.('.xvm-lb,.xvm-badge,.xvm-copy-md-button,.xvm-toast')) return true;
-    return String(node.className || '').split(/\s+/).some((cls) => cls.startsWith('xvm-'));
+  function isXvmOwnedElement(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (/(?:^|\s)xvm-/.test(String(node.className || ''))) return true;
+    return !!node.closest?.('.xvm-lb,.xvm-badge,.xvm-copy-md-button,.xvm-toast');
+  }
+
+  // True when a mutation only added/removed this extension's own overlay
+  // elements. Text changes are never "own" here; the ancestor walk in
+  // markNoteElementsDirty stops at xvm- nodes instead.
+  function isOwnMutation(mutation) {
+    if (mutation.type !== 'childList') return false;
+    const { addedNodes, removedNodes } = mutation;
+    for (let i = 0; i < addedNodes.length; i += 1) {
+      if (!isXvmOwnedElement(addedNodes[i])) return false;
+    }
+    for (let i = 0; i < removedNodes.length; i += 1) {
+      if (!isXvmOwnedElement(removedNodes[i])) return false;
+    }
+    return true;
   }
 
   function isOwnMutationBatch(mutations) {
-    return mutations.every((mutation) => {
-      const nodes = [...mutation.addedNodes, ...mutation.removedNodes];
-      return nodes.length > 0 && nodes.every(isXvmOwnedNode);
-    });
+    return mutations.every(isOwnMutation);
+  }
+
+  // Marks every known note element containing `target` for re-extraction,
+  // unless the change sits inside an area extraction ignores (comments, our
+  // own overlays). `walked` de-duplicates ancestor walks within one batch.
+  function markNoteElementsDirty(target, walked) {
+    const start = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
+    // Most changes are not inside any tracked note element; find that out
+    // before paying for selector matching on every ancestor.
+    let tracked = false;
+    for (let node = start; node && !walked.has(node) && !tracked; node = node.parentElement) {
+      tracked = noteElementState.has(node);
+    }
+    if (!tracked) {
+      for (let node = start; node && !walked.has(node); node = node.parentElement) walked.add(node);
+      return;
+    }
+    for (let node = start; node && !walked.has(node); node = node.parentElement) {
+      walked.add(node);
+      const state = noteElementState.get(node);
+      if (state) {
+        state.dirty = true;
+        dirtyNoteElements.add(node);
+      }
+      if (node.matches(MARKDOWN_NOISE_SELECTOR)) return;
+    }
+  }
+
+  // Whether a just-added (or re-linked) element can change which note
+  // elements exist. Most page mutations cannot, and then no scan is queued.
+  function mayAffectNoteElements(node) {
+    if (!node.isConnected) return false;
+    if (node.matches(NOTE_CANDIDATE_SELECTOR) || node.querySelector(NOTE_CANDIDATE_SELECTOR)) return true;
+    // Inside a note element (or note link) that is not tracked yet: this
+    // addition may be what makes it qualify.
+    const owner = node.parentElement?.closest(NOTE_CANDIDATE_SELECTOR);
+    return !!owner && !noteElementState.has(owner);
+  }
+
+  function queueMutations(mutations) {
+    const walked = new Set();
+    for (const mutation of mutations) {
+      // `foreign`: not just this extension adding/removing its own overlays
+      // (the per-node form of isOwnMutation, so each node is checked once).
+      let foreign = mutation.type !== 'childList';
+      if (mutation.type === 'attributes') {
+        if (mayAffectNoteElements(mutation.target)) pendingRoots.add(mutation.target);
+      } else if (mutation.type === 'childList') {
+        const { addedNodes, removedNodes } = mutation;
+        for (let i = 0; i < addedNodes.length; i += 1) {
+          const node = addedNodes[i];
+          if (isXvmOwnedElement(node)) continue;
+          foreign = true;
+          if (node.nodeType === Node.ELEMENT_NODE && mayAffectNoteElements(node)) pendingRoots.add(node);
+        }
+        for (let i = 0; i < removedNodes.length && !foreign; i += 1) {
+          foreign = !isXvmOwnedElement(removedNodes[i]);
+        }
+      }
+      if (foreign) markNoteElementsDirty(mutation.target, walked);
+    }
+    sawMutationSinceFullScan = true;
+    if (pendingRoots.size || dirtyNoteElements.size || hasUndersizedCandidates) scheduleScan(false);
   }
 
   const observer = new MutationObserver((mutations) => {
     if (isOwnMutationBatch(mutations)) return;
-    scheduleScan();
+    queueMutations(mutations);
   });
   function start() {
     scheduleScan();
-    observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
-    setInterval(scheduleScan, 2500);
+    observer.observe(document.documentElement || document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['href'],
+    });
+    setInterval(onScanTick, SCAN_TICK_MS);
   }
 
   if (document.readyState === 'loading') {
